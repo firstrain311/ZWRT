@@ -32,7 +32,7 @@ on:
         type: boolean
 
       lan_ip:
-        description: "固件默认后台 LAN IP (192.168.1.1 表示保持默认)"
+        description: "固件默认后台 LAN IP（仅填非 192.168.1.1 时强制写入，覆盖 board.json 默认值；192.168.1.1 表示保持默认）"
         required: false
         default: "192.168.1.1"
         type: string
@@ -212,14 +212,16 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 2          # 限制并行，避免多配置同时编译挤爆磁盘与缓存
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     env:
       BUILD_DIR: ${{ github.workspace }}/zwrt
       CCACHE_COMPILERCHECK: content
-      CCACHE_SLOPPINESS: file_macro,locale,time_macros
-      CCACHE_MAXSIZE: 4G
+      # 上游 rules.mk 在 CONFIG_CCACHE 下会强制 CCACHE_NOCOMPRESS=true，故无需设置 CCACHE_COMPRESS
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros,include_file_ctime,include_file_mtime
+      CCACHE_MAXSIZE: 5G
 
     steps:
       - name: Free disk space
@@ -240,11 +242,18 @@ jobs:
             /opt/google/chrome \
             /usr/local/share/chromium \
             /usr/local/share/powershell \
+            /usr/local/graalvm \
+            /usr/local/.ghcup \
+            /usr/local/share/perl \
+            /usr/local/lib/perl \
             2>/dev/null || true
 
           sudo apt-get -qq clean
           sudo apt-get -qq autoremove -y 2>/dev/null || true
           sudo docker system prune -af --volumes 2>/dev/null || true
+
+          # 再挤一点空间（AZ CLI / Gradle / Kotlin 等）
+          sudo rm -rf /usr/share/az_* /usr/share/gradle* /usr/share/kotlin* 2>/dev/null || true
 
           echo "=== 释放后 ==="
           df -h
@@ -278,14 +287,18 @@ jobs:
             qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time uglifyjs \
             upx-ucl unzip vim wget xmlto xsltproc xxd zlib1g-dev zstd
 
+      # ========== 缓存策略 ==========
+      # 1. 主键不再带 run_id，避免每次运行都另存一份新缓存、把 10GB 配额挤爆
+      # 2. dl 按 branch 共享（跨配置/设备复用下载），feeds 变化时主键自动变化
+      # 3. ccache 按 branch + target + subtarget 共享（同 SoC 设备复用）
       - name: Restore dl cache
         uses: actions/cache@v4
         with:
           path: ${{ env.BUILD_DIR }}/dl
-          key: zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-${{ github.run_id }}
+          key: zwrt-dl-v4-${{ inputs.branch }}-${{ hashFiles('**/feeds.conf.default') }}
           restore-keys: |
-            zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-
-            zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-
+            zwrt-dl-v4-${{ inputs.branch }}-
+            zwrt-dl-v4-
             zwrt-dl-v3-${{ inputs.branch }}-
 
       - name: Restore ccache
@@ -293,11 +306,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.BUILD_DIR }}/.ccache
-          key: zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-${{ github.run_id }}
+          key: zwrt-ccache-v4-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.subtarget }}
           restore-keys: |
-            zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-
+            zwrt-ccache-v4-${{ inputs.branch }}-${{ matrix.target }}-
+            zwrt-ccache-v4-${{ inputs.branch }}-
             zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-
-            zwrt-ccache-v3-${{ inputs.branch }}-
 
       - name: Update & install feeds
         working-directory: ${{ env.BUILD_DIR }}
@@ -319,18 +332,50 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      # ========== LAN IP 定制（仅非默认值时强制写入）==========
       - name: Customize LAN IP
         working-directory: ${{ env.BUILD_DIR }}
         env:
           LAN_IP_RAW: ${{ inputs.lan_ip }}
         run: |
+          set -euo pipefail
           LAN_IP=$(echo "$LAN_IP_RAW" | xargs)
-          if [ -n "$LAN_IP" ] && [ "$LAN_IP" != "192.168.1.1" ]; then
-            if [ -f package/base-files/files/bin/config_generate ]; then
-              sed -i "s/192\.168\.1\.1/${LAN_IP}/g" package/base-files/files/bin/config_generate
-            fi
-            echo "Default LAN IP updated to: $LAN_IP"
+
+          # 192.168.1.1 为固件默认值，保持原样，避免无谓修改各机型 board.json 默认配置
+          if [ -z "$LAN_IP" ] || [ "$LAN_IP" = "192.168.1.1" ]; then
+            echo "LAN IP 保持默认 192.168.1.1，跳过修改"
+            exit 0
           fi
+
+          if ! echo "$LAN_IP" | grep -qE '^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$'; then
+            echo "::error::lan_ip 格式无效: $LAN_IP（需为 IPv4 地址，如 192.168.1.254）"
+            exit 1
+          fi
+
+          echo "=== 设置默认 LAN IP 为: $LAN_IP ==="
+
+          # 1. 修改 config_generate 里的 fallback
+          if [ -f package/base-files/files/bin/config_generate ]; then
+            sed -i "s/192\.168\.1\.1/${LAN_IP}/g" package/base-files/files/bin/config_generate
+            echo "已修改 package/base-files/files/bin/config_generate"
+          fi
+
+          # 2. 写入 uci-defaults，首次启动时强制覆盖 board.json 带来的默认值（最可靠）
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-custom-lan-ip <<EOF
+          #!/bin/sh
+          # 强制设置 LAN IP（由 GitHub Actions 注入）
+          uci -q batch <<-EOC
+          set network.lan.proto='static'
+          delete network.lan.ipaddr
+          add_list network.lan.ipaddr='${LAN_IP}/24'
+          commit network
+          EOC
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/99-custom-lan-ip
+          echo "已写入 files/etc/uci-defaults/99-custom-lan-ip"
+          echo "LAN IP 配置完成: $LAN_IP"
 
       - name: Prepare .config
         working-directory: ${{ env.BUILD_DIR }}
@@ -404,6 +449,7 @@ jobs:
               fi
             done
 
+            # yq 4.5x 常见踩坑依赖：强制删掉后由编译过程重新拉取完整模块
             rm -rf \
               dl/go-mod-cache/github.com/mattn/go-isatty@* \
               dl/go-mod-cache/github.com/hashicorp/hcl@* \
@@ -455,6 +501,7 @@ jobs:
           exit $RC
 
       - name: Collect build outputs
+        if: always()
         working-directory: ${{ env.BUILD_DIR }}
         run: |
           OUT_DIR="bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
@@ -468,7 +515,7 @@ jobs:
           if [ -f "$OUT_DIR/sha256sums" ]; then
             cp -v "$OUT_DIR/sha256sums" "$STAGE_DIR/${{ matrix.name }}.sha256sums"
           fi
-          cp -v .config "$STAGE_DIR/${{ matrix.name }}.config"
+          cp -v .config "$STAGE_DIR/${{ matrix.name }}.config" 2>/dev/null || true
 
           if [ "${{ inputs.all_kmods }}" = "true" ] && [ -d "$OUT_DIR/packages" ]; then
             tar -C "$OUT_DIR" -cf - packages | zstd -T0 -9 -o "$STAGE_DIR/zwrt-kmods-${{ matrix.name }}-${{ matrix.target }}-${{ matrix.subtarget }}.tar.zst"
@@ -484,11 +531,13 @@ jobs:
           fi
 
       - name: Upload Actions Artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fw-${{ matrix.name }}
           path: ${{ github.workspace }}/release_files/${{ matrix.name }}/*
           retention-days: 14
+          if-no-files-found: warn
 
   # ==========================================================
   # Job 3: 汇总所有配置的编译产物并统一发布到 GitHub Release
