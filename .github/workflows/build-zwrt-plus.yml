@@ -1,0 +1,878 @@
+name: Build ZWRT Firmware (Multi-Device & Full Plugins)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "源码分支 (推荐 next)"
+        required: true
+        default: "next"
+        type: string
+
+      device_profile:
+        description: "主选机型或批量预设 (可与下方 extra_devices 叠加多选)"
+        required: true
+        default: "zte_f7005mv3 - 中兴 ZXHN F7005MV3 (移动版 2.5G光猫)"
+        type: choice
+        options:
+          # === 0. 多选/批量预设 ===
+          - "custom_only - [仅自定义] 只编译下方 extra_devices 填写的机型"
+          - "preset_wired_10g - [批量多选] 全部可刷机纯有线 10G 光猫 (不含仅内存版)"
+          - "preset_wifi_fttr - [批量多选] 全部可刷机 Wi-Fi/FTTR 光猫 (不含仅内存版)"
+          - "preset_routers - [批量多选] 全部路由器 (SR1010 / SR1010 Max)"
+          # === 1. 无线/有线路由器 (无光口) ===
+          - "zte_zxslc-sr1010 - 中兴 ZXSLC SR1010 (5x2.5G/保留原厂双槽)"
+          - "zte_zxslc-sr1010-max - 中兴 ZXSLC SR1010 Max (5x2.5G/单槽大分区)"
+          - "zte_zxslc-sr7420 - 中兴 BE7200 MAX / SR7420 (Wi-Fi 7/需外部引导)"
+          # === 2. 纯有线 10G 光猫 (无Wi-Fi) ===
+          - "star_sg350h - 星网锐捷 STAR SG350H / SG351 / SG350 v1.1"
+          - "cmdc_hx5-9salite - 中移铁通 CMDC HX5-9saLite"
+          - "zte_f7005mv3 - 中兴 ZXHN F7005MV3 (移动版 2.5G光猫)"
+          - "zte_f7005tv3 - 中兴 ZXHN F7005TV3 (电信版 2.5G光猫)"
+          - "zte_f7015mv3 - 中兴 ZXHN F7015MV3 (移动版)"
+          - "zte_f7015tv3 - 中兴 ZXHN F7015TV3 (电信版)"
+          - "zte_f7015uv3b - 中兴 ZXHN F7015UV3b (联通版)"
+          - "skyworth_sk-d840n - 创维 Skyworth SK-D840N (移动版)"
+          - "skyworth_sk-d841n - 创维 Skyworth SK-D841N (移动带电话口)"
+          - "skyworth_sk-d847n - 创维 Skyworth SK-D847N (移动版)"
+          - "skyworth_sk-d849n-cu - 创维 Skyworth SK-D849N CU (联通版)"
+          - "star_sg651h - 星网锐捷 STAR SG651H (仅initramfs内存版)"
+          # === 3. Wi-Fi 6 / Wi-Fi 7 光猫与 FTTR 主网关 ===
+          - "zte_g7615 - 中兴 ZXHN G7615 (ZX279132四核/Wi-Fi 6)"
+          - "zte_g7615a - 中兴 ZXHN G7615A (ZX279132/双光口)"
+          - "zte_g7615v2 - 中兴 ZXHN G7615V2 (Wi-Fi 6)"
+          - "zte_g7615av5 - 中兴 ZXHN G7615AV5 (FTTR主网关/Wi-Fi 6)"
+          - "zte_g7715v5 - 中兴 ZXHN G7715V5 (Wi-Fi 7)"
+          - "zte_f7615uv3b - 中兴 ZXHN F7615UV3b (联通FTTR)"
+          - "zte_f7615mv3 - 中兴 ZXHN F7615MV3 (移动Wi-Fi 6)"
+          - "zte_f7615mv30 - 中兴 ZXHN F7615MV30"
+          - "zte_hx5_fm1pro - 中兴 ZXHN HX5-FM1Pro"
+          - "zte_g7611v2 - 中兴 ZXHN G7611V2 (仅initramfs内存版)"
+          - "star_sg659hz - 星网锐捷 STAR SG659HZ (仅initramfs内存版)"
+          - "zte_g100s-17n3 - 中兴 ZXEN G100S/P-17N3 512M (仅initramfs内存版)"
+          - "cmdc_dcmg150 - 中移铁通 CMDC DCMG150 (仅initramfs内存版)"
+          - "cmcc_fxm6000 - 中国移动 FXM6000 (仅initramfs内存版)"
+          # === 4. ZX279131 平台 ===
+          - "ruijie_t60g - 锐捷 Ruijie T60G (ZX279131/仅initramfs内存版)"
+
+      extra_devices:
+        description: "追加/多选机型 Profile 代号 (空格或逗号分隔，如 zte_f7005tv3,zte_g7615av5)"
+        required: false
+        default: ""
+        type: string
+
+      build_initramfs:
+        description: "同时生成 initramfs.itb 内存引导包 (首次刷机/TFTP测试建议开启)"
+        required: false
+        default: true
+        type: boolean
+
+      all_kmods:
+        description: "编译全部 kmod 内核模块并打包 tar.zst (⚠️ 额外吃 20-40GB 磁盘，强烈建议仅单设备时开启)"
+        required: false
+        default: false
+        type: boolean
+
+      pkg_iptv:
+        description: "插件: IPTV 管理 (luci-app-zte-iptv 含组播代理/转单播)"
+        required: false
+        default: false
+        type: boolean
+
+      pkg_qos:
+        description: "流控/网速控制 (NPU Smart SQM 与 sbwml 版 eqos)"
+        required: true
+        default: "zte-sqm (ZWRT NPU Smart SQM，推荐)"
+        type: choice
+        options:
+          - "zte-sqm (ZWRT NPU Smart SQM，推荐)"
+          - "eqos (sbwml版按IP限速，不走NPU)"
+          - "both (两者都装)"
+          - "none (不装)"
+
+      pkg_audit_bw:
+        description: "流量统计与带宽监控 (ZWRT 审计 与 nlbwmon)"
+        required: true
+        default: "zte-audit (ZWRT 流量与安全审计，推荐)"
+        type: choice
+        options:
+          - "zte-audit (ZWRT 流量与安全审计，推荐)"
+          - "nlbwmon (带宽监控，菜单移至网络下)"
+          - "both (两者都装)"
+          - "none (不装)"
+
+      pkg_proxy_zwrt:
+        description: "ZWRT 内置分流/代理 (Prism 与 FlowProxy)"
+        required: true
+        default: "none (不装)"
+        type: choice
+        options:
+          - "none (不装)"
+          - "prism (Prism 透明代理与NPU TUN)"
+          - "flowproxy (FlowProxy 流量分流)"
+          - "both (两者都装)"
+
+      pkg_nikki:
+        description: "插件: Nikki 透明代理 (自动添加 OpenWrt-nikki 源)"
+        required: false
+        default: false
+        type: boolean
+
+      pkg_mosdns:
+        description: "插件: MosDNS v5 (自动拉取 sbwml/luci-app-mosdns)"
+        required: false
+        default: false
+        type: boolean
+
+      pkg_ebpf:
+        description: "eBPF 高级加速/代理 (dae 自动开 BTF / mcfast 组播快转)"
+        required: true
+        default: "none (不装)"
+        type: choice
+        options:
+          - "none (不装)"
+          - "dae (dae eBPF代理，自动开BTF)"
+          - "mcfast (mcfast eBPF组播快转)"
+          - "both (两者都装)"
+
+      pkg_zmesh_fttr:
+        description: "组网与光猫扩展 (ZMesh / FTTR 下行从光猫管理)"
+        required: true
+        default: "none (不装)"
+        type: choice
+        options:
+          - "none (不装)"
+          - "zmesh (ZMesh 跨平台组网)"
+          - "fttr (FTTR 从光猫管理)"
+          - "both (两者都装)"
+
+      pkg_share:
+        description: "插件: 网络共享 (推荐轻量内核级 ksmbd)"
+        required: true
+        default: "none (不装)"
+        type: choice
+        options:
+          - "none (不装)"
+          - "ksmbd (内核级SMB共享，轻量推荐)"
+          - "samba4 (传统Samba4共享)"
+
+      pkg_usb_storage:
+        description: "USB 存储驱动与磁盘管理 (diskman 自动拉取 sbwml 版)"
+        required: true
+        default: "none (不装)"
+        type: choice
+        options:
+          - "none (不装)"
+          - "drivers-only (仅USB存储+exFAT/NTFS/ext4驱动与挂载)"
+          - "diskman (存储驱动 + sbwml版 luci-app-diskman)"
+
+      pkg_webdav:
+        description: "插件: WebDAV (自动拉取 sbwml/luci-app-webdav)"
+        required: false
+        default: false
+        type: boolean
+
+      pkg_ddns:
+        description: "插件: 动态 DNS (ddns 与 ddns-go)"
+        required: true
+        default: "none (不装)"
+        type: choice
+        options:
+          - "none (不装)"
+          - "ddns (传统轻量 luci-app-ddns)"
+          - "ddns-go (Go版 luci-app-ddns-go)"
+          - "both (两者都装)"
+
+      pkg_port_forward:
+        description: "端口映射与打洞 (sbwml版 Socat 与 NATMap)"
+        required: true
+        default: "none (不装)"
+        type: choice
+        options:
+          - "none (不装)"
+          - "socat (仅 sbwml版 Socat 端口转发)"
+          - "natmap (仅 NATMap 打洞映射)"
+          - "both (Socat + NATMap 都装)"
+
+      pkg_upnp_kms:
+        description: "常用服务: UPnP IGD/PCP 与 KMS 服务器 (sbwml版 vlmcsd)"
+        required: true
+        default: "upnp (仅 UPnP IGD 和 PCP)"
+        type: choice
+        options:
+          - "upnp (仅 UPnP IGD 和 PCP)"
+          - "kms (仅 sbwml版 KMS 服务器)"
+          - "both (UPnP + KMS 都装)"
+          - "none (都不装)"
+
+      pkg_fwupdate:
+        description: "插件: GitHub Releases 在线升级 (luci-app-fwupdate)"
+        required: false
+        default: true
+        type: boolean
+
+      extra_packages:
+        description: "额外软件包 (空格或逗号分隔，如 luci-app-ttyd luci-app-lxc luci-theme-aerowrt kmod-tcp-bbr)"
+        required: false
+        default: "luci-app-ttyd"
+        type: string
+
+      custom_feeds:
+        description: "自定义 feeds (可选，多条用英文分号 ; 分隔)"
+        required: false
+        default: ""
+        type: string
+
+      lan_ip:
+        description: "固件默认后台 LAN IP"
+        required: false
+        default: "192.168.1.1"
+        type: string
+
+      enable_ccache:
+        description: "启用 ccache 与 dl 源码缓存加速编译"
+        required: false
+        default: true
+        type: boolean
+
+      publish_release:
+        description: "编译完成后自动发布到 GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  # ==========================================================
+  # Job 1: 解析多选机型、匹配 Target、生成并行构建矩阵
+  # ==========================================================
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      device_summary: ${{ steps.resolve.outputs.device_summary }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+        continue-on-error: true
+
+      - name: Prepare ZWRT metadata
+        id: resolve
+        env:
+          EXTRA_RAW: ${{ inputs.extra_devices }}
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/target/linux/zte" ]; then
+            SRC_DIR="$GITHUB_WORKSPACE"
+          else
+            git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/fxfall/ZWRT.git /tmp/zwrt_meta
+            SRC_DIR="/tmp/zwrt_meta"
+          fi
+
+          SHA=$(git -C "$SRC_DIR" rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d-%H%M%S')
+
+          CHOICE_KEY="${{ inputs.device_profile }}"
+          CHOICE_KEY="${CHOICE_KEY%% *}"
+
+          export SRC_DIR CHOICE_KEY
+          python3 - <<'PY' > /tmp/matrix_env.txt
+          import json, os, re, subprocess, sys
+
+          src = os.environ["SRC_DIR"]
+          choice = os.environ["CHOICE_KEY"].strip()
+          extra = os.environ.get("EXTRA_RAW", "")
+
+          presets = {
+              "custom_only": [],
+              "preset_routers": ["zte_zxslc-sr1010", "zte_zxslc-sr1010-max"],
+              "preset_wired_10g": [
+                  "star_sg350h", "cmdc_hx5-9salite",
+                  "zte_f7005mv3", "zte_f7005tv3",
+                  "zte_f7015mv3", "zte_f7015tv3", "zte_f7015uv3b",
+                  "skyworth_sk-d840n", "skyworth_sk-d841n", "skyworth_sk-d847n", "skyworth_sk-d849n-cu"
+              ],
+              "preset_wifi_fttr": [
+                  "zte_g7615", "zte_g7615a", "zte_g7615v2", "zte_g7615av5",
+                  "zte_g7715v5", "zte_f7615uv3b", "zte_f7615mv3", "zte_f7615mv30", "zte_hx5_fm1pro"
+              ],
+          }
+
+          devices = []
+          if choice in presets:
+              devices.extend(presets[choice])
+          elif choice:
+              devices.append(choice)
+
+          for token in re.split(r'[\s,;]+', extra.strip()):
+              if token:
+                  devices.append(token)
+
+          seen = set()
+          unique_devices = []
+          for d in devices:
+              if d not in seen:
+                  seen.add(d)
+                  unique_devices.append(d)
+
+          if not unique_devices:
+              print("::error::未选择任何有效机型！请在 device_profile 选择机型或在 extra_devices 填写代号。", file=sys.stderr)
+              sys.exit(1)
+
+          def find_target(dev_id):
+              zx31 = os.path.join(src, "target/linux/zx279131")
+              zte_dir = os.path.join(src, "target/linux/zte")
+              pattern = f"define Device/{dev_id}([[:space:]]|$)"
+              if os.path.isdir(zx31):
+                  r = subprocess.run(["grep", "-rqE", pattern, zx31])
+                  if r.returncode == 0:
+                      return "zx279131", "generic"
+              if os.path.isdir(zte_dir):
+                  r = subprocess.run(["grep", "-rqE", pattern, zte_dir])
+                  if r.returncode == 0:
+                      return "zte", "zx279133"
+              return None, None
+
+          matrix_list = []
+          for d in unique_devices:
+              t, st = find_target(d)
+              if not t:
+                  print(f"::error::未在 target/linux/ 中找到机型 '{d}'，请检查 Profile 名称或分支！", file=sys.stderr)
+                  sys.exit(1)
+              if d == "zte_zxslc-sr7420":
+                  print("::warning::SR7420 需自行提供 SR7420_UBOOT_BIN 与 SR7420_HEADER_BIN，否则不会生成 sysupgrade.bin。", file=sys.stderr)
+              matrix_list.append({"device": d, "target": t, "subtarget": st})
+
+          print(f"MATRIX_JSON={json.dumps(matrix_list)}")
+          print(f"SUMMARY={','.join(unique_devices)}")
+          PY
+
+          MATRIX_JSON=$(grep '^MATRIX_JSON=' /tmp/matrix_env.txt | cut -d= -f2-)
+          SUMMARY=$(grep '^SUMMARY=' /tmp/matrix_env.txt | cut -d= -f2-)
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "device_summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$SUMMARY" == *","* ]]; then
+            echo "release_tag=zwrt-multi-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_tag=zwrt-${SUMMARY}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "=== 本次待编译机型列表 ==="
+          echo "$MATRIX_JSON"
+
+  # ==========================================================
+  # Job 2: 并行编译选中的每个机型
+  # ==========================================================
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+
+    steps:
+      - name: Free disk space
+        run: |
+          echo "=== 释放前 ==="
+          df -h
+
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /opt/microsoft \
+            /usr/local/lib/node_modules \
+            /usr/share/miniconda \
+            /opt/google/chrome \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            2>/dev/null || true
+
+          sudo apt-get -qq clean
+          sudo apt-get -qq autoremove -y 2>/dev/null || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+
+          echo "=== 释放后 ==="
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+        continue-on-error: true
+
+      - name: Prepare ZWRT source directory
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/target/linux/zte" ]; then
+            echo "BUILD_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          else
+            git clone --depth=1 -b "${{ inputs.branch }}" https://github.com/fxfall/ZWRT.git "$GITHUB_WORKSPACE/zwrt"
+            echo "BUILD_DIR=$GITHUB_WORKSPACE/zwrt" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar flex \
+            gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged \
+            help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
+            mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools python3-setuptools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time uglifyjs \
+            upx-ucl unzip vim wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      # v3：避开之前可能被半截恢复的坏 go-mod-cache
+      - name: Restore dl cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/dl
+          key: zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-
+            zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-
+            zwrt-dl-v3-${{ inputs.branch }}-
+
+      - name: Restore ccache
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/.ccache
+          key: zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-
+            zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-
+            zwrt-ccache-v3-${{ inputs.branch }}-
+
+      - name: Update & install feeds + third-party plugins
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set -e
+
+          if [ "${{ inputs.pkg_nikki }}" = "true" ]; then
+            if ! grep -qE 'OpenWrt-nikki|nikkinikki-org/OpenWrt-nikki' feeds.conf.default 2>/dev/null; then
+              echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >> feeds.conf.default
+            fi
+          fi
+
+          if [ -n "${{ inputs.custom_feeds }}" ]; then
+            IFS=';' read -ra FEEDS <<< "${{ inputs.custom_feeds }}"
+            for feed in "${FEEDS[@]}"; do
+              feed_trimmed=$(echo "$feed" | xargs)
+              if [ -n "$feed_trimmed" ]; then
+                echo "$feed_trimmed" >> feeds.conf.default
+              fi
+            done
+          fi
+
+          ./scripts/feeds update -a
+
+          if [ "${{ inputs.pkg_mosdns }}" = "true" ]; then
+            rm -rf feeds/packages/net/mosdns feeds/luci/applications/luci-app-mosdns package/luci-app-mosdns
+            git clone --depth=1 -b v5 https://github.com/sbwml/luci-app-mosdns.git package/luci-app-mosdns
+            if [ -d "package/luci-app-mosdns/v2ray-geodata" ]; then rm -rf feeds/packages/net/v2ray-geodata; fi
+            if [ -d "package/luci-app-mosdns/v2dat" ]; then rm -rf feeds/packages/net/v2dat; fi
+          fi
+
+          if [ "${{ inputs.pkg_webdav }}" = "true" ]; then
+            rm -rf feeds/luci/applications/luci-app-webdav package/luci-app-webdav
+            git clone --depth=1 https://github.com/sbwml/luci-app-webdav.git package/luci-app-webdav
+          fi
+
+          if [[ "${{ inputs.pkg_usb_storage }}" == diskman* ]]; then
+            rm -rf feeds/luci/applications/luci-app-diskman package/luci-app-diskman
+            git clone --depth=1 https://github.com/sbwml/luci-app-diskman.git package/luci-app-diskman
+          fi
+
+          if [[ "${{ inputs.pkg_ddns }}" == ddns-go* || "${{ inputs.pkg_ddns }}" == both* ]]; then
+            if [ ! -d feeds/luci/applications/luci-app-ddns-go ] && [ ! -d package/luci-app-ddns-go ]; then
+              rm -rf feeds/packages/net/ddns-go
+              git clone --depth=1 https://github.com/sirpdboy/luci-app-ddns-go.git package/luci-app-ddns-go
+            fi
+          fi
+
+          NEED_SBWML_PKGS=false
+          if [[ "${{ inputs.pkg_port_forward }}" == socat* || "${{ inputs.pkg_port_forward }}" == both* ]]; then
+            NEED_SBWML_PKGS=true
+          fi
+          if [[ "${{ inputs.pkg_upnp_kms }}" == kms* || "${{ inputs.pkg_upnp_kms }}" == both* ]]; then
+            NEED_SBWML_PKGS=true
+          fi
+          if [[ "${{ inputs.pkg_qos }}" == eqos* || "${{ inputs.pkg_qos }}" == both* ]]; then
+            NEED_SBWML_PKGS=true
+          fi
+
+          if [ "$NEED_SBWML_PKGS" = "true" ]; then
+            git clone --depth=1 https://github.com/sbwml/openwrt_pkgs.git /tmp/sbwml_pkgs
+            mkdir -p package/sbwml
+
+            if [[ "${{ inputs.pkg_port_forward }}" == socat* || "${{ inputs.pkg_port_forward }}" == both* ]] && [ -d /tmp/sbwml_pkgs/luci-app-socat ]; then
+              rm -rf feeds/luci/applications/luci-app-socat
+              cp -rf /tmp/sbwml_pkgs/luci-app-socat package/sbwml/
+            fi
+
+            if [[ "${{ inputs.pkg_upnp_kms }}" == kms* || "${{ inputs.pkg_upnp_kms }}" == both* ]] && [ -d /tmp/sbwml_pkgs/luci-app-vlmcsd ]; then
+              rm -rf feeds/luci/applications/luci-app-vlmcsd
+              cp -rf /tmp/sbwml_pkgs/luci-app-vlmcsd package/sbwml/
+              if [ -d /tmp/sbwml_pkgs/vlmcsd ]; then
+                rm -rf feeds/packages/net/vlmcsd
+                cp -rf /tmp/sbwml_pkgs/vlmcsd package/sbwml/
+              fi
+            fi
+
+            if [[ "${{ inputs.pkg_qos }}" == eqos* || "${{ inputs.pkg_qos }}" == both* ]] && [ -d /tmp/sbwml_pkgs/luci-app-eqos ]; then
+              rm -rf feeds/luci/applications/luci-app-eqos
+              cp -rf /tmp/sbwml_pkgs/luci-app-eqos package/sbwml/
+            fi
+
+            rm -rf /tmp/sbwml_pkgs
+          fi
+
+          if [[ "${{ inputs.pkg_audit_bw }}" == nlbwmon* || "${{ inputs.pkg_audit_bw }}" == both* ]]; then
+            sed -i 's/services/network/g' feeds/luci/applications/luci-app-nlbwmon/root/usr/share/luci/menu.d/luci-app-nlbwmon.json 2>/dev/null || true
+            sed -i 's/services/network/g' feeds/luci/applications/luci-app-nlbwmon/htdocs/luci-static/resources/view/nlbw/config.js 2>/dev/null || true
+          fi
+
+          ./scripts/feeds install -a
+
+      - name: Customize LAN IP
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          LAN_IP=$(echo "${{ inputs.lan_ip }}" | xargs)
+          if [ -n "$LAN_IP" ] && [ "$LAN_IP" != "192.168.1.1" ]; then
+            if [ -f package/base-files/files/bin/config_generate ]; then
+              sed -i "s/192\.168\.1\.1/${LAN_IP}/g" package/base-files/files/bin/config_generate
+            fi
+            echo "Default LAN IP updated to: $LAN_IP"
+          fi
+
+      - name: Generate .config
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_${{ matrix.target }}=y
+          CONFIG_TARGET_${{ matrix.target }}_${{ matrix.subtarget }}=y
+          CONFIG_TARGET_${{ matrix.target }}_${{ matrix.subtarget }}_DEVICE_${{ matrix.device }}=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          EOF
+
+          if [ "${{ inputs.enable_ccache }}" = "true" ]; then
+            printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          fi
+
+          if [ "${{ inputs.build_initramfs }}" = "true" ]; then
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y" >> .config
+          fi
+          if [ "${{ inputs.all_kmods }}" = "true" ]; then
+            echo "CONFIG_ALL_KMODS=y" >> .config
+          fi
+
+          cat >> .config <<'SOUND_FIX'
+          # CONFIG_SOUND is not set
+          # CONFIG_SND is not set
+          # CONFIG_SND_COMPRESS_OFFLOAD is not set
+          # CONFIG_PACKAGE_kmod-sound-core is not set
+          # CONFIG_PACKAGE_kmod-sound-seq is not set
+          # CONFIG_PACKAGE_kmod-sound-soc-core is not set
+          SOUND_FIX
+
+          add_pkg() {
+            echo "CONFIG_PACKAGE_$1=y" >> .config
+          }
+
+          if [ "${{ inputs.pkg_iptv }}" = "true" ];     then add_pkg "luci-app-zte-iptv"; fi
+          if [ "${{ inputs.pkg_nikki }}" = "true" ];    then add_pkg "luci-app-nikki"; fi
+          if [ "${{ inputs.pkg_mosdns }}" = "true" ];   then add_pkg "luci-app-mosdns"; fi
+          if [ "${{ inputs.pkg_webdav }}" = "true" ];   then add_pkg "luci-app-webdav"; fi
+          if [ "${{ inputs.pkg_fwupdate }}" = "true" ]; then add_pkg "luci-app-fwupdate"; fi
+
+          case "${{ inputs.pkg_upnp_kms }}" in
+            upnp*) add_pkg "luci-app-upnp" ;;
+            kms*)  add_pkg "luci-app-vlmcsd" ;;
+            both*) add_pkg "luci-app-upnp"; add_pkg "luci-app-vlmcsd" ;;
+          esac
+
+          case "${{ inputs.pkg_qos }}" in
+            zte-sqm*) add_pkg "luci-app-zte-sqm" ;;
+            eqos*)    add_pkg "luci-app-eqos" ;;
+            both*)    add_pkg "luci-app-zte-sqm"; add_pkg "luci-app-eqos" ;;
+          esac
+
+          case "${{ inputs.pkg_audit_bw }}" in
+            zte-audit*) add_pkg "luci-app-zte-audit" ;;
+            nlbwmon*)   add_pkg "luci-app-nlbwmon" ;;
+            both*)      add_pkg "luci-app-zte-audit"; add_pkg "luci-app-nlbwmon" ;;
+          esac
+
+          case "${{ inputs.pkg_proxy_zwrt }}" in
+            prism*)     add_pkg "luci-app-prism" ;;
+            flowproxy*) add_pkg "luci-app-flowproxy" ;;
+            both*)      add_pkg "luci-app-prism"; add_pkg "luci-app-flowproxy" ;;
+          esac
+
+          case "${{ inputs.pkg_ebpf }}" in
+            dae*)
+              add_pkg "dae"
+              echo "CONFIG_KERNEL_DEBUG_INFO_BTF=y" >> .config
+              ;;
+            mcfast*)
+              add_pkg "mcfast"
+              ;;
+            both*)
+              add_pkg "dae"
+              add_pkg "mcfast"
+              echo "CONFIG_KERNEL_DEBUG_INFO_BTF=y" >> .config
+              ;;
+          esac
+
+          case "${{ inputs.pkg_zmesh_fttr }}" in
+            zmesh*) add_pkg "luci-app-zmesh" ;;
+            fttr*)  add_pkg "luci-app-zte-fttr" ;;
+            both*)  add_pkg "luci-app-zmesh"; add_pkg "luci-app-zte-fttr" ;;
+          esac
+
+          case "${{ inputs.pkg_share }}" in
+            ksmbd*)  add_pkg "luci-app-ksmbd" ;;
+            samba4*) add_pkg "luci-app-samba4" ;;
+          esac
+
+          case "${{ inputs.pkg_usb_storage }}" in
+            drivers-only*|diskman*)
+              add_pkg "block-mount"
+              add_pkg "kmod-usb-storage"
+              add_pkg "kmod-usb-storage-uas"
+              add_pkg "kmod-fs-ext4"
+              add_pkg "kmod-fs-exfat"
+              add_pkg "kmod-fs-ntfs3"
+              if [[ "${{ inputs.pkg_usb_storage }}" == diskman* ]]; then
+                add_pkg "luci-app-diskman"
+              fi
+              ;;
+          esac
+
+          case "${{ inputs.pkg_ddns }}" in
+            ddns-go*) add_pkg "luci-app-ddns-go" ;;
+            both*)    add_pkg "luci-app-ddns"; add_pkg "luci-app-ddns-go" ;;
+            ddns*)    add_pkg "luci-app-ddns" ;;
+          esac
+
+          case "${{ inputs.pkg_port_forward }}" in
+            socat*)  add_pkg "luci-app-socat" ;;
+            natmap*) add_pkg "luci-app-natmap" ;;
+            both*)   add_pkg "luci-app-socat"; add_pkg "luci-app-natmap" ;;
+          esac
+
+          if [ -n "${{ inputs.extra_packages }}" ]; then
+            for pkg in $(echo "${{ inputs.extra_packages }}" | tr ',' ' '); do
+              if [ -n "$pkg" ]; then
+                add_pkg "$pkg"
+              fi
+            done
+          fi
+
+          make defconfig
+
+          sed -i -E 's/^(CONFIG_(SOUND|SND|SND_COMPRESS_OFFLOAD|PACKAGE_kmod-sound-[^=]*))=[ym]/# \1 is not set/' .config
+          make defconfig
+
+          echo "=== [${{ matrix.device }}] 已选中的 Target / CCACHE / 核心插件清单 ==="
+          grep -E "^CONFIG_TARGET_.*=y|^CONFIG_(DEVEL|CCACHE|ALL_KMODS)=y|^CONFIG_PACKAGE_(luci-app-|dae|mcfast|prplmesh|zmesh|nikki|mosdns|ddns-go|vlmcsd|ksmbd|samba4|webdav|natmap|socat|nlbwmon|eqos|block-mount|kmod-tcp-bbr|yq)" .config \
+            | grep -v "_INCLUDE_" || true
+
+          echo "=== Sound 相关配置确认（应全部为 is not set）==="
+          grep -E "CONFIG_(SOUND|SND|PACKAGE_kmod-sound)" .config || true
+
+      - name: Download sources
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \; 2>/dev/null || true
+          make download -j$(nproc) || make download -j1 V=s
+          if [ -n "$(find dl -maxdepth 1 -type f -size -1024c 2>/dev/null)" ]; then
+            find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \; || true
+            make download -j1 V=s
+          fi
+
+      # ===== 关键修复：清洗残缺的 Go 模块缓存（解决 yq 编译失败）=====
+      - name: Sanitize Go module cache
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set +e
+          if [ -d dl/go-mod-cache ]; then
+            echo "=== 扫描不完整的 go-mod-cache 模块 ==="
+            # 没有任何 .go 文件的模块目录视为残缺
+            find dl/go-mod-cache -mindepth 2 -maxdepth 2 -type d 2>/dev/null | while read -r d; do
+              if [ -z "$(find "$d" -name '*.go' 2>/dev/null | head -1)" ]; then
+                echo "Removing incomplete module: $d"
+                rm -rf "$d"
+              fi
+            done
+
+            # yq 4.5x 常见踩坑依赖：强制删掉后由后续编译重新拉取完整模块
+            rm -rf \
+              dl/go-mod-cache/github.com/mattn/go-isatty@* \
+              dl/go-mod-cache/github.com/hashicorp/hcl@* \
+              dl/go-mod-cache/github.com/zclconf/go-cty@* \
+              dl/go-mod-cache/github.com/google/go-cmp@* \
+              dl/go-mod-cache/github.com/pkg/diff@* \
+              dl/go-mod-cache/github.com/mikefarah/yq@* \
+              2>/dev/null || true
+
+            echo "=== 清洗完成 ==="
+          else
+            echo "dl/go-mod-cache 不存在，跳过"
+          fi
+
+      - name: Compile firmware
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          if [ "${{ inputs.enable_ccache }}" = "true" ]; then
+            export CCACHE_DIR="$PWD/.ccache"
+            ccache -z || true
+          fi
+
+          echo "开始编译 ${{ matrix.device }} ($(nproc) 线程)..."
+
+          set +e
+          make -j$(nproc)
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "::warning::首次编译失败 (exit=$RC)，清理 Go 模块缓存后重试一次..."
+            rm -rf dl/go-mod-cache
+            make package/feeds/packages/yq/clean 2>/dev/null || true
+            make download -j$(nproc) || make download -j1 V=s || true
+            make -j$(nproc)
+            RC=$?
+            if [ $RC -ne 0 ]; then
+              echo "::warning::并行重试仍失败，改用单线程 V=s 输出详细日志..."
+              make -j1 V=s
+              RC=$?
+            fi
+          fi
+
+          if [ "${{ inputs.enable_ccache }}" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            ccache -s || true
+          fi
+
+          exit $RC
+
+      - name: Collect build outputs
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          OUT_DIR="bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
+          STAGE_DIR="$GITHUB_WORKSPACE/release_files"
+
+          mkdir -p "$STAGE_DIR"
+          cp -v "$OUT_DIR"/*.bin "$STAGE_DIR"/ 2>/dev/null || true
+          cp -v "$OUT_DIR"/*.itb "$STAGE_DIR"/ 2>/dev/null || true
+          cp -v "$OUT_DIR"/*.img "$STAGE_DIR"/ 2>/dev/null || true
+          cp -v "$OUT_DIR"/*.manifest "$STAGE_DIR"/ 2>/dev/null || true
+          if [ -f "$OUT_DIR/sha256sums" ]; then
+            cp -v "$OUT_DIR/sha256sums" "$STAGE_DIR/${{ matrix.device }}.sha256sums"
+          fi
+          cp -v .config "$STAGE_DIR/${{ matrix.device }}.config"
+
+          if [ "${{ inputs.all_kmods }}" = "true" ] && [ -d "$OUT_DIR/packages" ]; then
+            tar -C "$OUT_DIR" -cf - packages | zstd -T0 -9 -o "$STAGE_DIR/zwrt-kmods-${{ matrix.target }}-${{ matrix.subtarget }}.tar.zst"
+          fi
+
+          echo "=== [${{ matrix.device }}] 产物列表 ==="
+          ls -lh "$STAGE_DIR" || true
+
+          if [ -z "$(ls -A "$STAGE_DIR" 2>/dev/null | grep -E '\.(bin|itb|img)$' || true)" ]; then
+            echo "::warning::[${{ matrix.device }}] 未产出任何固件文件，请检查上面的编译日志。"
+          elif ! ls "$STAGE_DIR"/*.bin >/dev/null 2>&1; then
+            echo "::notice::[${{ matrix.device }}] 当前仅产出 initramfs.itb（内存版），请勿强行写入闪存。详见 docs/flashing/README.md"
+          fi
+
+      - name: Upload Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.device }}
+          path: ${{ github.workspace }}/release_files/*
+          retention-days: 14
+
+  # ==========================================================
+  # Job 3: 汇总所有机型的编译产物并统一发布到 GitHub Release
+  # ==========================================================
+  publish:
+    needs: [prepare, build]
+    if: ${{ !cancelled() && inputs.publish_release && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download all device artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fw-*
+          path: artifacts
+        continue-on-error: true
+
+      - name: Stage release files
+        run: |
+          mkdir -p release_all
+          if [ -d artifacts ]; then
+            find artifacts -type f -exec cp -vf {} release_all/ \;
+          fi
+          ls -lh release_all/ || true
+          echo "release_all 文件数: $(find release_all -type f 2>/dev/null | wc -l)"
+
+      - name: Check release files exist
+        id: check_files
+        run: |
+          COUNT=$(find release_all -type f 2>/dev/null | wc -l)
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::没有任何产物可发布，跳过 GitHub Release。请检查 build 日志。"
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.check_files.outputs.has_files == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: "ZWRT (${{ needs.prepare.outputs.sha }}) - ${{ needs.prepare.outputs.device_summary }}"
+          body: |
+            ### ZWRT 自动编译固件（多机型并行构建）
+            - **包含机型**: `${{ needs.prepare.outputs.device_summary }}`
+            - **源码分支 / Commit**: `${{ inputs.branch }}` / `${{ needs.prepare.outputs.sha }}`
+            - **默认后台地址**: `http://${{ inputs.lan_ip }}`
+            - **生成 initramfs**: `${{ inputs.build_initramfs }}` | **全量 kmods 打包**: `${{ inputs.all_kmods }}`
+            - **流控 / 审计**: `${{ inputs.pkg_qos }}` / `${{ inputs.pkg_audit_bw }}`
+            - **共享 / 存储 / WebDAV**: `${{ inputs.pkg_share }}` / `${{ inputs.pkg_usb_storage }}` / `${{ inputs.pkg_webdav }}`
+            - **代理 / DNS**: ZWRT`${{ inputs.pkg_proxy_zwrt }}` | Nikki`${{ inputs.pkg_nikki }}` | MosDNS`${{ inputs.pkg_mosdns }}` | eBPF`${{ inputs.pkg_ebpf }}`
+            - **额外软件包**: `${{ inputs.extra_packages }}`
+
+            > ⚠️ **刷机与升级提醒**
+            > - 刷机前请阅读 `docs/flashing/README.md`，备份原厂校准分区（wlan / usercfg / paramtag 等）。
+            > - **F7005MV3 不能像 SR1010 那样直接在原厂网页刷**：需 TTL 改 env，或使用社区 bootweb 免拆方案后再网页上传。
+            > - 标明「仅内存版」的机型只会生成 `initramfs.itb`，请勿强行写入闪存。
+            > - 若开启了 `luci-app-fwupdate`，刷机后在路由器界面把更新源仓库改成你自己的 `<用户名>/<仓库名>` 即可一键 OTA 检测升级。
+            > - 多设备并行构建时，若个别设备失败，本 Release 仅包含成功设备的产物，请查看 Actions 日志定位失败原因。
+          files: release_all/*
