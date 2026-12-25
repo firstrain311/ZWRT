@@ -56,7 +56,7 @@ on:
           - "ruijie_t60g - 锐捷 Ruijie T60G (ZX279131/仅initramfs内存版)"
 
       extra_devices:
-        description: "追加/多选机型 Profile 代号 (空格或逗号分隔，如 zte_f7005tv3,zte_g7615av5)"
+        description: "追加/多选机型 Profile 代号 (空格或逗号分隔，如 zte_f7015tv3,zte_g7615av5)"
         required: false
         default: ""
         type: string
