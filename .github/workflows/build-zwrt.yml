@@ -1,0 +1,551 @@
+name: Build ZWRT Firmware
+
+# 独立构建仓库版工作流（配合 configs/my.config 使用）
+# 仓库中只需保留本文件与 configs/*.config，不需要放 ZWRT 源码。
+# 工作流运行时会克隆 fxfall/ZWRT 指定分支，并把匹配到的配置文件作为 .config 编译。
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "ZWRT 源码分支 (推荐 next)"
+        required: true
+        default: "next"
+        type: string
+
+      config_glob:
+        description: "配置文件路径或通配符 (默认 configs/*.config，多个文件将并行编译)"
+        required: true
+        default: "configs/*.config"
+        type: string
+
+      enable_ccache:
+        description: "启用 ccache 与 dl 源码缓存加速"
+        required: false
+        default: true
+        type: boolean
+
+      all_kmods:
+        description: "同时编译全部 kmod 模块并打包 (⚠️ 额外占用 20-40GB 磁盘，建议仅单配置时开启)"
+        required: false
+        default: false
+        type: boolean
+
+      lan_ip:
+        description: "固件默认后台 LAN IP (192.168.1.1 表示保持默认)"
+        required: false
+        default: "192.168.1.1"
+        type: string
+
+      custom_feeds:
+        description: "附加 feeds (可选，多条用英文分号 ; 分隔，如 src-git foo https://github.com/x/y.git;main)"
+        required: false
+        default: ""
+        type: string
+
+      publish_release:
+        description: "编译完成后自动发布到 GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ==========================================================
+  # Job 1: 解析 configs/*.config，匹配 Target 并生成并行构建矩阵
+  # ==========================================================
+  prepare:
+    name: Resolve configs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      device_summary: ${{ steps.resolve.outputs.device_summary }}
+
+    steps:
+      - name: Checkout config repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Clone ZWRT metadata
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/zwrt_meta
+          git clone --depth=1 -b "$BRANCH" https://github.com/fxfall/ZWRT.git /tmp/zwrt_meta
+
+      - name: Resolve configs and create matrix
+        id: resolve
+        env:
+          CONFIG_GLOB: ${{ inputs.config_glob }}
+          SRC_DIR: /tmp/zwrt_meta
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          SHA=$(git -C "$SRC_DIR" rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d-%H%M%S')
+
+          export CONFIG_GLOB SRC_DIR BRANCH SHA DATE
+          python3 - <<'PY' > /tmp/matrix_env.txt
+          import glob
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          ws = os.environ["GITHUB_WORKSPACE"]
+          src = os.environ["SRC_DIR"]
+          pattern = os.environ.get("CONFIG_GLOB", "configs/*.config").strip()
+          if not pattern:
+              print("::error::config_glob 不能为空", file=sys.stderr)
+              sys.exit(1)
+          if not os.path.isabs(pattern):
+              pattern = os.path.join(ws, pattern)
+          files = sorted(p for p in glob.glob(pattern, recursive=True) if os.path.isfile(p))
+
+          if not files:
+              print(f"::error::未匹配到任何配置文件: {os.environ.get('CONFIG_GLOB')}", file=sys.stderr)
+              sys.exit(1)
+
+          def find_target(dev):
+              zx31 = os.path.join(src, "target/linux/zx279131")
+              zte = os.path.join(src, "target/linux/zte")
+              pat = rf"define Device/{dev}([[:space:]]|$)"
+              if os.path.isdir(zx31):
+                  if subprocess.run(["grep", "-rqE", pat, zx31]).returncode == 0:
+                      return "zx279131", "generic"
+              if os.path.isdir(zte):
+                  if subprocess.run(["grep", "-rqE", pat, zte]).returncode == 0:
+                      return "zte", "zx279133"
+              return None, None
+
+          entries = []
+          names = set()
+          for path in files:
+              rel = os.path.relpath(path, ws).replace(os.sep, "/")
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  text = fh.read()
+
+              matches = re.findall(
+                  r"^CONFIG_TARGET_[A-Za-z0-9_]+_DEVICE_([A-Za-z0-9_.-]+)=y\s*$", text, re.M
+              )
+              if len(matches) != 1:
+                  print(
+                      f"::error::[{rel}] 必须且只能包含一行 CONFIG_TARGET_..._DEVICE_<机型>=y（当前匹配到 {len(matches)} 行）",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              dev = matches[0]
+              target, subtarget = find_target(dev)
+              if not target:
+                  print(
+                      f"::error::[{rel}] 中的机型 '{dev}' 未在源码分支 {os.environ.get('BRANCH')} 的 target/linux/ 中找到",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              stem = os.path.splitext(os.path.basename(path))[0]
+              name = re.sub(r"[^A-Za-z0-9._-]", "-", stem) or re.sub(r"[^A-Za-z0-9._-]", "-", dev)
+              if name in names:
+                  print(f"::error::配置文件名冲突: {name}（请保证 configs/ 下文件名唯一）", file=sys.stderr)
+                  sys.exit(1)
+              names.add(name)
+
+              if dev == "zte_zxslc-sr7420":
+                  print(
+                      "::warning::SR7420 需自行准备外部引导文件 SR7420_UBOOT_BIN 与 SR7420_HEADER_BIN，否则不会生成 sysupgrade.bin。",
+                      file=sys.stderr,
+                  )
+
+              entries.append(
+                  {
+                      "config": rel,
+                      "name": name,
+                      "device": dev,
+                      "target": target,
+                      "subtarget": subtarget,
+                  }
+              )
+
+          summary = ",".join(e["device"] for e in entries)
+          if len(entries) == 1:
+              tag = f"zwrt-{entries[0]['device']}-{os.environ['DATE']}-{os.environ['SHA']}"
+          else:
+              tag = f"zwrt-multi-{os.environ['DATE']}-{os.environ['SHA']}"
+
+          print(f"MATRIX_JSON={json.dumps(entries)}")
+          print(f"SUMMARY={summary}")
+          print(f"RELEASE_TAG={tag}")
+          PY
+
+          MATRIX_JSON=$(grep '^MATRIX_JSON=' /tmp/matrix_env.txt | cut -d= -f2-)
+          SUMMARY=$(grep '^SUMMARY=' /tmp/matrix_env.txt | cut -d= -f2-)
+          RELEASE_TAG=$(grep '^RELEASE_TAG=' /tmp/matrix_env.txt | cut -d= -f2-)
+
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "device_summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+          echo "=== 本次待编译配置 ==="
+          echo "$MATRIX_JSON"
+
+  # ==========================================================
+  # Job 2: 并行编译每个配置文件对应的机型
+  # ==========================================================
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    env:
+      BUILD_DIR: ${{ github.workspace }}/zwrt
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+
+    steps:
+      - name: Free disk space
+        run: |
+          echo "=== 释放前 ==="
+          df -h
+
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /opt/microsoft \
+            /usr/local/lib/node_modules \
+            /usr/share/miniconda \
+            /opt/google/chrome \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            2>/dev/null || true
+
+          sudo apt-get -qq clean
+          sudo apt-get -qq autoremove -y 2>/dev/null || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+
+          echo "=== 释放后 ==="
+          df -h
+
+      - name: Checkout config repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Clone ZWRT source
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR"
+          git clone --depth=1 -b "$BRANCH" https://github.com/fxfall/ZWRT.git "$BUILD_DIR"
+          echo "源码提交: $(git -C "$BUILD_DIR" rev-parse --short HEAD)"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar flex \
+            gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged \
+            help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
+            mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools python3-setuptools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time uglifyjs \
+            upx-ucl unzip vim wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Restore dl cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/dl
+          key: zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-
+            zwrt-dl-v3-${{ inputs.branch }}-${{ matrix.target }}-
+            zwrt-dl-v3-${{ inputs.branch }}-
+
+      - name: Restore ccache
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/.ccache
+          key: zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.device }}-
+            zwrt-ccache-v3-${{ inputs.branch }}-${{ matrix.target }}-
+            zwrt-ccache-v3-${{ inputs.branch }}-
+
+      - name: Update & install feeds
+        working-directory: ${{ env.BUILD_DIR }}
+        env:
+          CUSTOM_FEEDS: ${{ inputs.custom_feeds }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$CUSTOM_FEEDS" ]; then
+            IFS=';' read -ra FEEDS <<< "$CUSTOM_FEEDS"
+            for feed in "${FEEDS[@]}"; do
+              feed_trimmed=$(echo "$feed" | xargs)
+              if [ -n "$feed_trimmed" ]; then
+                echo "$feed_trimmed" >> feeds.conf.default
+              fi
+            done
+          fi
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Customize LAN IP
+        working-directory: ${{ env.BUILD_DIR }}
+        env:
+          LAN_IP_RAW: ${{ inputs.lan_ip }}
+        run: |
+          LAN_IP=$(echo "$LAN_IP_RAW" | xargs)
+          if [ -n "$LAN_IP" ] && [ "$LAN_IP" != "192.168.1.1" ]; then
+            if [ -f package/base-files/files/bin/config_generate ]; then
+              sed -i "s/192\.168\.1\.1/${LAN_IP}/g" package/base-files/files/bin/config_generate
+            fi
+            echo "Default LAN IP updated to: $LAN_IP"
+          fi
+
+      - name: Prepare .config
+        working-directory: ${{ env.BUILD_DIR }}
+        env:
+          ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+          ALL_KMODS: ${{ inputs.all_kmods }}
+        run: |
+          set -euo pipefail
+
+          cp "$GITHUB_WORKSPACE/${{ matrix.config }}" .config
+
+          drop_opt() {
+            sed -i -E "/^($1=|# $1 is not set$)/d" .config
+          }
+          set_y() {
+            drop_opt "$1"
+            echo "$1=y" >> .config
+          }
+          unset_y() {
+            drop_opt "$1"
+            echo "# $1 is not set" >> .config
+          }
+
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            set_y CONFIG_DEVEL
+            set_y CONFIG_CCACHE
+          else
+            unset_y CONFIG_CCACHE
+          fi
+
+          if [ "$ALL_KMODS" = "true" ]; then
+            set_y CONFIG_ALL_KMODS
+          else
+            unset_y CONFIG_ALL_KMODS
+          fi
+
+          make defconfig
+
+          # 强制关闭声音子系统（避免依赖带入 kmod-sound-*）
+          sed -i -E 's/^(CONFIG_(SOUND|SND|SND_COMPRESS_OFFLOAD|PACKAGE_kmod-sound-[^=]*))=[ym]/# \1 is not set/' .config
+          make defconfig
+
+          echo "=== [${{ matrix.device }}] 已生效的关键配置 ==="
+          grep -E "^CONFIG_TARGET_.*=y|^CONFIG_(DEVEL|CCACHE|ALL_KMODS)=y|^CONFIG_PACKAGE_(luci-app-|luci-lib-|dae|mcfast|kmod-)" .config \
+            | grep -v "_INCLUDE_" | head -100 || true
+
+          echo "=== 声音相关配置确认（应全部为 is not set）==="
+          grep -E "CONFIG_(SOUND|SND|PACKAGE_kmod-sound)" .config || true
+
+      - name: Download sources
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \; 2>/dev/null || true
+          make download -j$(nproc) || make download -j1 V=s
+          if [ -n "$(find dl -maxdepth 1 -type f -size -1024c 2>/dev/null)" ]; then
+            find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \; || true
+            make download -j1 V=s
+          fi
+
+      # ===== 清洗残缺的 Go 模块缓存（避免 yq 等 Go 包编译失败）=====
+      - name: Sanitize Go module cache
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set +e
+          if [ -d dl/go-mod-cache ]; then
+            echo "=== 扫描不完整的 go-mod-cache 模块 ==="
+            find dl/go-mod-cache -mindepth 2 -maxdepth 2 -type d 2>/dev/null | while read -r d; do
+              if [ -z "$(find "$d" -name '*.go' 2>/dev/null | head -1)" ]; then
+                echo "Removing incomplete module: $d"
+                rm -rf "$d"
+              fi
+            done
+
+            rm -rf \
+              dl/go-mod-cache/github.com/mattn/go-isatty@* \
+              dl/go-mod-cache/github.com/hashicorp/hcl@* \
+              dl/go-mod-cache/github.com/zclconf/go-cty@* \
+              dl/go-mod-cache/github.com/google/go-cmp@* \
+              dl/go-mod-cache/github.com/pkg/diff@* \
+              dl/go-mod-cache/github.com/mikefarah/yq@* \
+              2>/dev/null || true
+
+            echo "=== 清洗完成 ==="
+          else
+            echo "dl/go-mod-cache 不存在，跳过"
+          fi
+
+      - name: Compile firmware
+        working-directory: ${{ env.BUILD_DIR }}
+        env:
+          ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+        run: |
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            export CCACHE_DIR="$PWD/.ccache"
+            ccache -z || true
+          fi
+
+          echo "开始编译 ${{ matrix.device }} ($(nproc) 线程)..."
+
+          set +e
+          make -j$(nproc)
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "::warning::首次编译失败 (exit=$RC)，清理 Go 模块缓存后重试一次..."
+            rm -rf dl/go-mod-cache
+            make package/feeds/packages/yq/clean 2>/dev/null || true
+            make download -j$(nproc) || make download -j1 V=s || true
+            make -j$(nproc)
+            RC=$?
+            if [ $RC -ne 0 ]; then
+              echo "::warning::并行重试仍失败，改用单线程 V=s 输出详细日志..."
+              make -j1 V=s
+              RC=$?
+            fi
+          fi
+
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            ccache -s || true
+          fi
+
+          exit $RC
+
+      - name: Collect build outputs
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          OUT_DIR="bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
+          STAGE_DIR="$GITHUB_WORKSPACE/release_files/${{ matrix.name }}"
+
+          mkdir -p "$STAGE_DIR"
+          cp -v "$OUT_DIR"/*.bin "$STAGE_DIR"/ 2>/dev/null || true
+          cp -v "$OUT_DIR"/*.itb "$STAGE_DIR"/ 2>/dev/null || true
+          cp -v "$OUT_DIR"/*.img "$STAGE_DIR"/ 2>/dev/null || true
+          cp -v "$OUT_DIR"/*.manifest "$STAGE_DIR"/ 2>/dev/null || true
+          if [ -f "$OUT_DIR/sha256sums" ]; then
+            cp -v "$OUT_DIR/sha256sums" "$STAGE_DIR/${{ matrix.name }}.sha256sums"
+          fi
+          cp -v .config "$STAGE_DIR/${{ matrix.name }}.config"
+
+          if [ "${{ inputs.all_kmods }}" = "true" ] && [ -d "$OUT_DIR/packages" ]; then
+            tar -C "$OUT_DIR" -cf - packages | zstd -T0 -9 -o "$STAGE_DIR/zwrt-kmods-${{ matrix.name }}-${{ matrix.target }}-${{ matrix.subtarget }}.tar.zst"
+          fi
+
+          echo "=== [${{ matrix.device }}] 产物列表 ==="
+          ls -lh "$STAGE_DIR" || true
+
+          if [ -z "$(ls -A "$STAGE_DIR" 2>/dev/null | grep -E '\.(bin|itb|img)$' || true)" ]; then
+            echo "::warning::[${{ matrix.device }}] 未产出任何固件文件，请检查上面的编译日志。"
+          elif ! ls "$STAGE_DIR"/*.bin >/dev/null 2>&1; then
+            echo "::notice::[${{ matrix.device }}] 当前仅产出 initramfs.itb（内存版），请勿强行写入闪存。详见 docs/flashing/README.md"
+          fi
+
+      - name: Upload Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.name }}
+          path: ${{ github.workspace }}/release_files/${{ matrix.name }}/*
+          retention-days: 14
+
+  # ==========================================================
+  # Job 3: 汇总所有配置的编译产物并统一发布到 GitHub Release
+  # ==========================================================
+  publish:
+    name: Publish release
+    needs: [prepare, build]
+    if: ${{ !cancelled() && inputs.publish_release && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Download all config artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fw-*
+          path: artifacts
+        continue-on-error: true
+
+      - name: Stage release files
+        run: |
+          mkdir -p release_all
+          if [ -d artifacts ]; then
+            find artifacts -type f -exec cp -vf {} release_all/ \;
+          fi
+          ls -lh release_all/ || true
+          echo "release_all 文件数: $(find release_all -type f 2>/dev/null | wc -l)"
+
+      - name: Check release files exist
+        id: check_files
+        run: |
+          COUNT=$(find release_all -type f 2>/dev/null | wc -l)
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::没有任何产物可发布，跳过 GitHub Release。请检查 build 日志。"
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.check_files.outputs.has_files == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: "ZWRT (${{ needs.prepare.outputs.sha }}) - ${{ needs.prepare.outputs.device_summary }}"
+          body: |
+            ### ZWRT 自动编译固件（配置驱动 / 独立构建仓库）
+            - **包含机型**: `${{ needs.prepare.outputs.device_summary }}`
+            - **配置文件**: `${{ inputs.config_glob }}`
+            - **源码分支 / Commit**: `${{ inputs.branch }}` / `${{ needs.prepare.outputs.sha }}`
+            - **默认后台地址**: `http://${{ inputs.lan_ip }}`
+            - **全量 kmods 打包**: `${{ inputs.all_kmods }}`
+
+            > ⚠️ **刷机与升级提醒**
+            > - 刷机前请阅读 `docs/flashing/README.md`，备份原厂校准分区（wlan / usercfg / paramtag 等）。
+            > - **F7005MV3 不能像 SR1010 那样直接在原厂网页刷**：需 TTL 改 env，或使用社区 bootweb 免拆方案后再网页上传。
+            > - 标明「仅内存版」的机型只会生成 `initramfs.itb`，请勿强行写入闪存。
+            > - 若启用了 `luci-app-fwupdate`，刷机后在路由器界面把更新源仓库改成你自己的 `<用户名>/<仓库名>` 即可一键 OTA 检测升级。
+            > - 多配置并行构建时，若个别配置失败，本 Release 仅包含成功配置的产物，请查看 Actions 日志定位失败原因。
+          files: release_all/*
