@@ -457,7 +457,7 @@ jobs:
       # 2. dl 按 branch 共享（跨设备复用下载），feeds 变化时主键自动变化
       # 3. ccache 按 branch + target + subtarget 共享（同 SoC 设备复用）
       - name: Restore dl cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ env.BUILD_DIR }}/dl
           key: zwrt-dl-v4-${{ inputs.branch }}-${{ hashFiles('**/feeds.conf.default') }}
@@ -468,7 +468,7 @@ jobs:
 
       - name: Restore ccache
         if: ${{ inputs.enable_ccache }}
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ env.BUILD_DIR }}/.ccache
           key: zwrt-ccache-v4-${{ inputs.branch }}-${{ matrix.target }}-${{ matrix.subtarget }}
@@ -856,7 +856,7 @@ jobs:
 
       - name: Upload Actions Artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: fw-${{ matrix.device }}
           path: ${{ github.workspace }}/release_files/*
@@ -873,7 +873,7 @@ jobs:
 
     steps:
       - name: Download all device artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: fw-*
           path: artifacts
@@ -901,7 +901,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: steps.check_files.outputs.has_files == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           name: "ZWRT (${{ needs.prepare.outputs.sha }}) - ${{ needs.prepare.outputs.device_summary }}"
